@@ -12,7 +12,11 @@
 #include <chrono>
 #include <thread>
 
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+
 #include "../server/app.hpp"
+#include "../server/epsilon.hpp"
 #include "../src/ai.hpp"
 #include "../src/elo.hpp"
 #include "../src/move_json.hpp"
@@ -150,9 +154,163 @@ static void test_pass_store()
     std::remove("tests/test_pass.db-shm");
 }
 
+// --- Connexion unique Epsilon Forge : jetons EdDSA signés comme epsilon-auth le fait
+static std::string b64url(const std::string& in)
+{
+    static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    unsigned int buffer = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        buffer = (buffer << 8) | c;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out.push_back(abc[(buffer >> bits) & 63]);
+        }
+    }
+    if (bits > 0) {
+        out.push_back(abc[(buffer << (6 - bits)) & 63]);
+    }
+    return out;
+}
+
+static std::string public_pem(EVP_PKEY* key)
+{
+    BIO* bio = BIO_new(BIO_s_mem());
+    PEM_write_bio_PUBKEY(bio, key);
+    char* data = nullptr;
+    long size = BIO_get_mem_data(bio, &data);
+    std::string pem(data, static_cast<size_t>(size));
+    BIO_free(bio);
+    return pem;
+}
+
+static std::string sign_token(EVP_PKEY* key, const json& claims)
+{
+    std::string body = b64url(R"({"alg":"EdDSA","typ":"JWT"})") + "." + b64url(claims.dump());
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    assert(EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) == 1);
+    unsigned char sig[64];
+    size_t len = sizeof(sig);
+    assert(EVP_DigestSign(ctx, sig, &len, reinterpret_cast<const unsigned char*>(body.data()), body.size()) == 1);
+    EVP_MD_CTX_free(ctx);
+    return body + "." + b64url(std::string(reinterpret_cast<char*>(sig), len));
+}
+
+static void test_epsilon_login()
+{
+    EVP_PKEY* key = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519");
+    EVP_PKEY* other = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519");
+    assert(key && other);
+    const std::string iss = "https://account.example.test";
+    long long now = std::time(nullptr);
+    auto claims = [&](const std::string& state, const std::string& aud = "gemspire", long long exp_offset = 60) {
+        return json({{"iss", iss}, {"aud", aud}, {"sub", "123456789012"}, {"username", "pierre"}, {"name", "Pierre"},
+                     {"state", state}, {"iat", now}, {"exp", now + exp_offset}, {"jti", "j" + state}});
+    };
+
+    // Vérification seule
+    std::string decoded;
+    assert(epsilon::base64url_decode(b64url("Gemspire!"), decoded) && decoded == "Gemspire!");
+    assert(!epsilon::base64url_decode("pas=valide", decoded));
+    json out;
+    std::string pem = public_pem(key);
+    assert(epsilon::verify_token(sign_token(key, claims("s1")), pem, iss, "gemspire", now, out).empty());
+    assert(out["sub"] == "123456789012");
+    assert(!epsilon::verify_token(sign_token(other, claims("s1")), pem, iss, "gemspire", now, out).empty());
+    assert(!epsilon::verify_token(sign_token(key, claims("s1", "wikicollector")), pem, iss, "gemspire", now, out).empty());
+    assert(!epsilon::verify_token(sign_token(key, claims("s1", "gemspire", -60)), pem, iss, "gemspire", now, out).empty());
+    assert(!epsilon::verify_token("a.b", pem, iss, "gemspire", now, out).empty());
+    std::string forged = sign_token(key, claims("s1"));
+    forged[forged.find('.') + 3] ^= 1;  // contenu modifié, signature d'origine
+    assert(!epsilon::verify_token(forged, pem, iss, "gemspire", now, out).empty());
+
+    // Parcours sur un vrai serveur : /auth/begin → /auth/discord/start (vers epsilon-auth) → /auth/epsilon/callback
+    std::remove("tests/test_server_epsilon.db");
+    ServerConfig config;
+    config.port = PORT + 2;
+    config.database = "tests/test_server_epsilon.db";
+    config.discord_client_id = "fake-discord-client";
+    config.public_url = "http://127.0.0.1";
+    config.min_version = SPLENDOR_VERSION;
+    config.rate_limit = 0;
+    config.epsilon_auth_url = iss;
+    config.epsilon_public_key = pem;
+    ServerApp app(config);
+    assert(app.ok());
+    httplib::Server server;
+    app.setup_routes(server);
+    std::thread thread([&]() { server.listen("127.0.0.1", PORT + 2); });
+    server.wait_until_ready();
+    httplib::Client client("127.0.0.1", PORT + 2);
+    client.set_default_headers({{"X-Splendor-Version", SPLENDOR_VERSION}});
+    client.set_follow_location(false);
+
+    auto begin = [&](const std::string& lid) {
+        auto body = json({{"provider", "discord"}, {"login", lid}, {"verifier", "v" + lid}}).dump();
+        auto r = client.Post("/auth/begin", body, "application/json");
+        assert(r && r->status == 200);
+    };
+    auto poll = [&](const std::string& lid) { return get(client, "/auth/poll?login=" + lid + "&verifier=v" + lid, ""); };
+    auto back = [&](const std::string& lid, const std::string& token) {
+        auto r = client.Get("/auth/epsilon/callback?state=" + lid + "&token=" + token);
+        assert(r);
+        return r->body;
+    };
+
+    // Départ : vers epsilon-auth, avec l'identifiant de connexion comme état
+    std::string lid = "epsilonepsilon0000000001";
+    begin(lid);
+    auto start = client.Get("/auth/discord/start?login=" + lid);
+    assert(start && start->status == 302);
+    assert(start->get_header_value("Location") == iss + "/authorize?app=gemspire&state=" + lid);
+    // Le retour Discord direct est fermé (il contournerait la vérification d'appartenance)
+    auto direct = client.Get("/auth/discord/callback?state=" + lid + "&code=x");
+    assert(direct && direct->body.find("Sign-in failed") != std::string::npos);
+    assert(poll(lid)["status"] == "pending");
+    // Bon jeton : session ouverte, compte Discord trouvé ou créé
+    std::string good = sign_token(key, claims(lid));
+    assert(back(lid, good).find("Signed in") != std::string::npos);
+    json done = poll(lid);
+    assert(done["status"] == "done");
+    std::string token = done["token"];
+    assert(!token.empty());
+    get(client, "/me", token);
+    // Le même jeton ne resert pas
+    assert(back(lid, good).find("Sign-in expired") != std::string::npos);
+    // Même compte Discord à la connexion suivante
+    std::string lid2 = "epsilonepsilon0000000002";
+    begin(lid2);
+    back(lid2, sign_token(key, claims(lid2)));
+    json again = poll(lid2);
+    assert(again["status"] == "done");
+    assert(get(client, "/me", again["token"])["id"] == get(client, "/me", token)["id"]);
+
+    // Refus : autre clé, autre jeu, état d'une autre connexion, jeton expiré
+    const std::vector<std::pair<std::string, std::string>> refused = {
+        {"epsilonepsilon0000000003", sign_token(other, claims("epsilonepsilon0000000003"))},
+        {"epsilonepsilon0000000004", sign_token(key, claims("epsilonepsilon0000000004", "wikicollector"))},
+        {"epsilonepsilon0000000005", sign_token(key, claims("epsilonepsilon0000000099"))},
+        {"epsilonepsilon0000000006", sign_token(key, claims("epsilonepsilon0000000006", "gemspire", -60))},
+    };
+    for (const auto& [id, bad] : refused) {
+        begin(id);
+        assert(back(id, bad).find("Sign-in failed") != std::string::npos);
+        assert(poll(id)["status"] == "error");
+    }
+
+    server.stop();
+    thread.join();
+    EVP_PKEY_free(key);
+    EVP_PKEY_free(other);
+    std::remove("tests/test_server_epsilon.db");
+}
+
 int main()
 {
     test_season_calendar();
+    test_epsilon_login();
     test_pass_store();
     std::remove("tests/test_server.db");
     ServerConfig config;

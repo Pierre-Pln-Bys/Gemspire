@@ -36,6 +36,9 @@ cpp-httplib, nlohmann/json et SQLite sont inclus dans `third_party/`.
 | `SPLENDOR_CONTACT_EMAIL` | adresse de contact affichée sur le site | vide |
 | `SPLENDOR_DISCORD_INVITE` | lien d'invitation du serveur Discord (site) | vide |
 | `SPLENDOR_ADMIN_DISCORD_IDS` | identifiants Discord des administrateurs (virgules) : panel `/panel-admin` et `/dev` du bot | vide = fermé |
+| `EPSILON_AUTH_URL` | connexion unique Epsilon Forge (`https://account.epsilon-forge.fr`) : la connexion Discord passe par ce service, réservée aux membres du serveur Discord Epsilon Forge | vide = Discord direct |
+| `EPSILON_AUTH_INTERNAL` | adresse du service sur la même machine (clé publique, appartenance au serveur pour l'Activité) | `http://127.0.0.1:3110` |
+| `EPSILON_AUTH_PUBKEY` | clé publique du service (PEM), si on ne veut pas la lire sur `EPSILON_AUTH_INTERNAL` | vide |
 
 Les secrets ne vont jamais dans le dépôt : mettez-les dans un fichier
 `/etc/splendor.env` lisible seulement par le service (voir plus bas).
@@ -55,6 +58,22 @@ ajouter l'adresse de retour. Seul le scope `identify` est demandé.
 → *Créer des identifiants* → *ID client OAuth* → type *Application Web* ;
 ajouter l'adresse de retour. Seul le scope `openid` est demandé (pas
 d'e-mail).
+
+## Connexion unique Epsilon Forge
+
+Avec `EPSILON_AUTH_URL`, « Se connecter avec Discord » passe par le service
+[epsilon-auth](https://account.epsilon-forge.fr) (dépôt privé de Pierre) au lieu de Discord directement :
+
+1. `/auth/discord/start?login=ID` redirige vers `EPSILON_AUTH_URL/authorize?app=gemspire&state=ID`.
+2. Le service connecte la personne avec Discord, vérifie qu'elle est **membre du serveur Discord Epsilon Forge**
+   (sinon : refus, avec le lien d'invitation), puis demande une confirmation (« Continuer vers Gemspire »).
+3. Retour sur `/auth/epsilon/callback?token=…&state=ID` : jeton signé EdDSA (Ed25519, 60 s) vérifié ici
+   (`server/epsilon.cpp` : signature, émetteur, `aud` = `gemspire`, expiration, `state` = `ID`). La suite est
+   identique (`/auth/poll`, compte retrouvé par son identifiant Discord, panel admin, liaison `/me/link`).
+4. Le retour Discord direct (`/auth/discord/callback`) est alors fermé ; l'Activité Discord garde son échange de
+   code mais vérifie aussi l'appartenance (`EPSILON_AUTH_INTERNAL/internal/member/<id>`).
+
+La connexion **Google reste ouverte à tous**, sans passer par Epsilon Forge.
 
 ## Comment se passe une connexion
 

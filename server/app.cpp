@@ -11,6 +11,7 @@
 #include "../src/move_json.hpp"
 #include "../src/season_pass.hpp"
 #include "../src/version.hpp"
+#include "epsilon.hpp"
 #include "favicon.hpp"
 #include "pages.hpp"
 
@@ -46,6 +47,12 @@ ServerConfig config_from_environment()
         config.contact_email = "contact@epsilon-forge.fr";
     }
     config.discord_invite = env("SPLENDOR_DISCORD_INVITE");
+    config.epsilon_auth_url = env("EPSILON_AUTH_URL");
+    while (!config.epsilon_auth_url.empty() && config.epsilon_auth_url.back() == '/') {
+        config.epsilon_auth_url.pop_back();
+    }
+    config.epsilon_auth_internal = env("EPSILON_AUTH_INTERNAL", config.epsilon_auth_internal);
+    config.epsilon_public_key = env("EPSILON_AUTH_PUBKEY");
     std::istringstream admins(env("SPLENDOR_ADMIN_DISCORD_IDS"));
     std::string admin;
     while (std::getline(admins, admin, ',')) {
@@ -314,6 +321,11 @@ static std::string redirect_uri(const ServerConfig& config, const std::string& p
 static std::string authorize_url(const ServerConfig& config, const std::string& provider, const std::string& state)
 {
     std::string redirect = url_encode(redirect_uri(config, provider));
+    if (provider == "discord" && !config.epsilon_auth_url.empty()) {
+        // Connexion unique Epsilon Forge : le service vérifie l'appartenance au serveur Discord et demande
+        // une confirmation (« Continuer vers Gemspire ») avant d'émettre le jeton
+        return config.epsilon_auth_url + "/authorize?app=gemspire&state=" + state;
+    }
     if (provider == "discord") {
         // Pas de prompt=none : la connexion ne peut pas se faire en silence dans
         // le dos d'une victime (voir le secret `verifier` exigé par /auth/poll).
@@ -556,6 +568,83 @@ void ServerApp::finish_login(const std::string& login, const std::string& provid
     }
 }
 
+void ServerApp::complete_oauth(const httplib::Request& request, httplib::Response& response,
+                               const std::string& provider, const std::string& login, const std::string& user_id,
+                               const std::string& error)
+{
+    bool back_to_play = false;
+    bool admin = false;
+    {
+        std::lock_guard<std::mutex> lock(logins_mutex_);
+        back_to_play = logins_[login].back_to_play;
+        admin = logins_[login].admin;
+    }
+    if (admin) {
+        {
+            std::lock_guard<std::mutex> lock(logins_mutex_);
+            logins_.erase(login);
+        }
+        if (!error.empty() || !is_admin(user_id)) {
+            std::cout << "Administration : connexion refusée (Discord " << user_id << ")" << std::endl;
+            reply_page(request, response, "Access denied", error.empty() ? "This account is not an administrator." : error);
+            return;
+        }
+        response.set_header("Set-Cookie", open_admin_session(user_id));
+        response.set_redirect("/panel-admin", 303);
+        return;
+    }
+    finish_login(login, provider, user_id, error);
+    // Jeu dans le navigateur : retour au jeu, qui termine la connexion (/auth/poll)
+    if (back_to_play) {
+        response.set_redirect("/play/?login=" + login);
+        return;
+    }
+    if (error.empty()) {
+        reply_page(request, response, "Signed in", "You can close this page and go back to Gemspire.");
+    } else {
+        reply_page(request, response, "Sign-in failed", error);
+    }
+}
+
+std::string ServerApp::epsilon_public_key()
+{
+    std::lock_guard<std::mutex> lock(epsilon_mutex_);
+    if (epsilon_key_.empty()) {
+        epsilon_key_ = config_.epsilon_public_key;
+    }
+    if (epsilon_key_.empty()) {
+        httplib::Client client(config_.epsilon_auth_internal);
+        client.set_connection_timeout(4);
+        client.set_read_timeout(4);
+        auto result = client.Get("/public-key");
+        if (result && result->status == 200 && result->body.find("BEGIN PUBLIC KEY") != std::string::npos) {
+            epsilon_key_ = result->body;
+        } else {
+            std::cerr << "Connexion Epsilon Forge : clé publique illisible sur " << config_.epsilon_auth_internal << std::endl;
+        }
+    }
+    return epsilon_key_;
+}
+
+int ServerApp::epsilon_member(const std::string& discord_id)
+{
+    if (discord_id.empty() || discord_id.find_first_not_of("0123456789") != std::string::npos) {
+        return 0;
+    }
+    httplib::Client client(config_.epsilon_auth_internal);
+    client.set_connection_timeout(4);
+    client.set_read_timeout(8);
+    auto result = client.Get("/internal/member/" + discord_id);
+    if (!result || result->status != 200) {
+        return -1;
+    }
+    json body = json::parse(result->body, nullptr, false);
+    if (body.is_discarded() || !body.is_object() || !body.contains("member") || !body["member"].is_boolean()) {
+        return -1;
+    }
+    return body["member"].get<bool>() ? 1 : 0;
+}
+
 void ServerApp::setup_routes(httplib::Server& server)
 {
     server.set_payload_max_length(16 * 1024);
@@ -676,6 +765,11 @@ void ServerApp::setup_routes(httplib::Server& server)
 
     server.Get(R"(/auth/(discord|google)/callback)", [this](const httplib::Request& request, httplib::Response& response) {
         std::string provider = request.matches[1];
+        // Connexion unique active : le retour Discord direct est fermé (il contournerait la vérification d'appartenance)
+        if (provider == "discord" && !config_.epsilon_auth_url.empty()) {
+            reply_page(request, response, "Sign-in failed", "Start again from the game.");
+            return;
+        }
         std::string login = request.get_param_value("state");
         {
             std::lock_guard<std::mutex> lock(logins_mutex_);
@@ -685,45 +779,48 @@ void ServerApp::setup_routes(httplib::Server& server)
                 return;
             }
         }
-        bool back_to_play = false;
-        {
-            std::lock_guard<std::mutex> lock(logins_mutex_);
-            back_to_play = logins_[login].back_to_play;
-        }
-        bool admin = false;
-        {
-            std::lock_guard<std::mutex> lock(logins_mutex_);
-            admin = logins_[login].admin;
-        }
         std::string user_id;
         std::string error = request.has_param("code")
                                 ? oauth_identity(config_, provider, request.get_param_value("code"), user_id)
                                 : "Sign-in cancelled.";
-        if (admin) {
-            {
-                std::lock_guard<std::mutex> lock(logins_mutex_);
-                logins_.erase(login);
-            }
-            if (!error.empty() || !is_admin(user_id)) {
-                std::cout << "Administration : connexion refusée (Discord " << user_id << ")" << std::endl;
-                reply_page(request, response, "Access denied", error.empty() ? "This account is not an administrator." : error);
+        complete_oauth(request, response, provider, login, user_id, error);
+    });
+
+    // Retour de la connexion unique Epsilon Forge : jeton signé (EdDSA) dont le `state` est l'identifiant de
+    // connexion. Une connexion ne finit qu'une fois (statut pending), le jeton ne peut donc pas resservir.
+    server.Get("/auth/epsilon/callback", [this](const httplib::Request& request, httplib::Response& response) {
+        std::string login = request.get_param_value("state");
+        if (config_.epsilon_auth_url.empty()) {
+            reply_page(request, response, "Sign-in failed", "This sign-in method isn't available.");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(logins_mutex_);
+            auto found = logins_.find(login);
+            if (found == logins_.end() || found->second.provider != "discord" || found->second.status != "pending") {
+                reply_page(request, response, "Sign-in expired", "Start again from the game.");
                 return;
             }
-            response.set_header("Set-Cookie", open_admin_session(user_id));
-            response.set_redirect("/panel-admin", 303);
-            return;
         }
-        finish_login(login, provider, user_id, error);
-        // Jeu dans le navigateur : retour au jeu, qui termine la connexion (/auth/poll)
-        if (back_to_play) {
-            response.set_redirect("/play/?login=" + login);
-            return;
-        }
+        json claims;
+        std::string error = epsilon::verify_token(request.get_param_value("token"), epsilon_public_key(),
+                                                  config_.epsilon_auth_url, "gemspire", std::time(nullptr), claims);
+        std::string user_id;
         if (error.empty()) {
-            reply_page(request, response, "Signed in", "You can close this page and go back to Gemspire.");
-        } else {
-            reply_page(request, response, "Sign-in failed", error);
+            if (!claims.contains("state") || claims["state"] != login) {
+                error = "This sign-in was started elsewhere. Start again from the game.";
+            } else if (!claims.contains("sub") || !claims["sub"].is_string()
+                       || claims["sub"].get<std::string>().find_first_not_of("0123456789") != std::string::npos
+                       || claims["sub"].get<std::string>().size() < 5 || claims["sub"].get<std::string>().size() > 25) {
+                error = "Unexpected sign-in token.";
+            } else {
+                user_id = claims["sub"].get<std::string>();
+            }
         }
+        if (!error.empty()) {
+            std::cout << "Connexion Epsilon Forge refusée : " << error << std::endl;
+        }
+        complete_oauth(request, response, "discord", login, user_id, error);
     });
 
     // Connexion de test, sans OAuth (seulement avec SPLENDOR_DEV_LOGIN=1)
@@ -762,6 +859,15 @@ void ServerApp::setup_routes(httplib::Server& server)
         std::string code = body["code"].get<std::string>();
         std::string user_id;
         std::string error = oauth_identity(config_, "discord", code, user_id, true);
+        // Connexion unique : l'Activité aussi est réservée aux membres du serveur Discord Epsilon Forge
+        if (error.empty() && !config_.epsilon_auth_url.empty()) {
+            int member = epsilon_member(user_id);
+            if (member == 0) {
+                error = "Gemspire with Discord is for members of the Epsilon Forge Discord server.";
+            } else if (member < 0) {
+                error = "Couldn't check your Epsilon Forge membership. Try again in a minute.";
+            }
+        }
         std::string login = "activity:" + code;  // clé interne, oubliée juste après
         finish_login(login, "discord", user_id, error);
         PendingLogin result;

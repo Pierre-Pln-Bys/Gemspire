@@ -31,6 +31,11 @@ struct ServerConfig {
     std::string min_version = "0.0.0";  // version minimale du jeu (SPLENDOR_MIN_VERSION, défaut : celle du serveur)
     std::string contact_email;     // affichée sur le site (SPLENDOR_CONTACT_EMAIL), facultative
     std::string discord_invite;    // invitation au serveur Discord (SPLENDOR_DISCORD_INVITE), facultative
+    // Connexion unique Epsilon Forge (repo epsilon-auth) : la connexion Discord passe par ce service, réservé aux
+    // membres du serveur Discord Epsilon Forge. Vide = connexion Discord directe (ancien fonctionnement).
+    std::string epsilon_auth_url;                                // EPSILON_AUTH_URL (ex. https://account.epsilon-forge.fr)
+    std::string epsilon_auth_internal = "http://127.0.0.1:3110";  // EPSILON_AUTH_INTERNAL (sur la Pi, sans tunnel)
+    std::string epsilon_public_key;                              // EPSILON_AUTH_PUBKEY (PEM) ; vide = lue sur le service
     // Comptes Discord administrateurs (SPLENDOR_ADMIN_DISCORD_IDS, séparés par des virgules) :
     // panel /panel-admin et commandes /dev du bot. Vide : administration fermée.
     std::vector<std::string> admin_discord_ids;
@@ -97,6 +102,14 @@ private:
     bool seat_for(int account, Seat& seat, std::string& error);
     void finish_login(const std::string& login, const std::string& provider, const std::string& provider_id,
                       const std::string& error);
+    // Fin d'un retour OAuth (Discord direct ou Epsilon Forge) : panel admin, session du jeu, page ou retour au jeu
+    void complete_oauth(const httplib::Request& request, httplib::Response& response, const std::string& provider,
+                        const std::string& login, const std::string& user_id, const std::string& error);
+    // Connexion unique Epsilon Forge
+    std::mutex epsilon_mutex_;
+    std::string epsilon_key_;  // clé publique (PEM), lue une fois
+    std::string epsilon_public_key();
+    int epsilon_member(const std::string& discord_id);  // 1 membre, 0 non, -1 inconnu (service ou Discord injoignable)
 
     // --- Administration (admin.cpp)
     void setup_admin_routes(httplib::Server& server);
